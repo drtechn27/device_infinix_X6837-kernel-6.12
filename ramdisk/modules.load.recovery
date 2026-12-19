@@ -122,6 +122,4 @@ ilitek_common.ko
 focaltech_noflash_common.ko
 nfc_i2c.ko
 tran-fp.ko
-lzo.ko
-lzo-rle.ko
 mtk_rfc_adapter.ko

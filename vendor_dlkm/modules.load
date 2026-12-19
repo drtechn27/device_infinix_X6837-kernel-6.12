@@ -87,8 +87,6 @@ tran_touch.ko
 ilitek_common.ko
 focaltech_noflash_common.ko
 nfc_i2c.ko
-lzo.ko
-lzo-rle.ko
 wmt_drv.ko
 wmt_chrdev_wifi.ko
 wlan_drv_gen4m_6789.ko
