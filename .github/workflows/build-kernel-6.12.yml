@@ -274,10 +274,12 @@ jobs:
         run: |
           TAG="kernel-6.12-${{ inputs.branch }}"
           TARBALL="$OUT_DIR/x6837-kernel-6.12-${{ inputs.branch }}.tar.zst"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$TARBALL" --clobber
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TARBALL" -R "${{ github.repository }}" --clobber
           else
             gh release create "$TAG" "$TARBALL" \
+              -R "${{ github.repository }}" \
+              --target "${{ inputs.branch }}" \
               --title "X6837 Linux 6.12 Prebuilt (${{ inputs.branch }})" \
               --notes-file "$LOG_DIR/summary.txt"
           fi
