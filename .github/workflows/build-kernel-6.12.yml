@@ -183,6 +183,7 @@ jobs:
             if [[ -f "$WS/dm/Module.symvers" ]]; then
               KERNEL_SRC="$WS/common" KERNEL_OUT="$GKI_OUT" DEVICE_MODULES_PATH="$WS/dm" \
                 DM_SYMVERS="$WS/dm/Module.symvers" \
+                KEEP_GOING="${{ inputs.keep_going == true && '1' || '0' }}" \
                 KBUILD_ARGS="ARCH=arm64 LLVM=1 LLVM_IAS=1 $KEEP_FLAG -j$JOBS" \
                 "$WS/vm/build_vendor_modules.sh" all 2>&1 | tee "$LOG_DIR/04_vm.log"
               VM_RC=${PIPESTATUS[0]}
