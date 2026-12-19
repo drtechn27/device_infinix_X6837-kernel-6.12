@@ -1,0 +1,46 @@
+name: Publish Kernel Release from Artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Workflow run ID containing built kernel artifact"
+        required: true
+        type: string
+      branch:
+        description: "Target branch/tag suffix (staging or lineage-24.0)"
+        required: true
+        default: "staging"
+        type: choice
+        options:
+          - staging
+          - lineage-24.0
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifact and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p pkg logs
+          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n "x6837-kernel-6.12-${{ inputs.branch }}" -D pkg
+          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n "k612-logs-${{ inputs.branch }}" -D logs
+          ls -lh pkg logs
+          TAG="kernel-6.12-${{ inputs.branch }}"
+          TARBALL="pkg/x6837-kernel-6.12-${{ inputs.branch }}.tar.zst"
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TARBALL" -R "${{ github.repository }}" --clobber
+            gh release edit "$TAG" -R "${{ github.repository }}" --notes-file logs/summary.txt
+          else
+            gh release create "$TAG" "$TARBALL" \
+              -R "${{ github.repository }}" \
+              --target "${{ inputs.branch }}" \
+              --title "X6837 Linux 6.12 Prebuilt (${{ inputs.branch }})" \
+              --notes-file logs/summary.txt
+          fi
