@@ -1,0 +1,282 @@
+name: Build Linux 6.12 Kernel (X6837)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to build from (drtechn27/*-6.12)"
+        required: true
+        default: "staging"
+        type: choice
+        options:
+          - staging
+          - lineage-24.0
+      keep_going:
+        description: "Pass -k to OOT make to collect all module errors in one run"
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: "Publish/update GitHub Release asset when build succeeds"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-kernel-612:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/lib/android || true
+          sudo docker system prune -af --volumes >/dev/null 2>&1 || true
+          df -h
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            bc bison build-essential cpio flex gawk libelf-dev libncurses-dev \
+            libssl-dev libxml2-utils lz4 python3 rsync zstd unzip device-tree-compiler \
+            ca-certificates curl git
+
+      - name: Checkout target kernel repo (modules.load lists)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          path: target-kernel
+
+      - name: Choose largest writable workspace mount
+        run: |
+          BEST_DIR="$RUNNER_TEMP/k612"
+          if [[ -d /mnt ]] && [[ "$(df -Pk /mnt | awk 'NR==2{print $4}')" -gt "$(df -Pk "$RUNNER_TEMP" | awk 'NR==2{print $4}')" ]]; then
+            BEST_DIR="/mnt/k612"
+            sudo mkdir -p "$BEST_DIR" && sudo chown "$USER:$USER" "$BEST_DIR"
+          fi
+          mkdir -p "$BEST_DIR/logs" "$BEST_DIR/out" "$BEST_DIR/tc" "$BEST_DIR/stage"
+          echo "WS=$BEST_DIR" >> "$GITHUB_ENV"
+          echo "LOG_DIR=$BEST_DIR/logs" >> "$GITHUB_ENV"
+          echo "OUT_DIR=$BEST_DIR/out" >> "$GITHUB_ENV"
+          echo "TC_DIR=$BEST_DIR/tc" >> "$GITHUB_ENV"
+          echo "STAGE_DIR=$BEST_DIR/stage" >> "$GITHUB_ENV"
+          df -h "$BEST_DIR"
+
+      - name: Shallow clone 6.12 kernel source repositories
+        run: |
+          BR="${{ inputs.branch }}"
+          git clone --depth=1 --single-branch -b "$BR" https://github.com/drtechn27/android_kernel_common-6.12.git "$WS/common"
+          git clone --depth=1 --single-branch -b "$BR" https://github.com/drtechn27/android_kernel_devices_modules-6.12.git "$WS/dm"
+          git clone --depth=1 --single-branch -b "$BR" https://github.com/drtechn27/android_vendor_mediatek_kernel_modules-6.12.git "$WS/vm"
+          echo "=== Pinned constants ==="
+          cat "$WS/common/build.config.constants"
+          CLANG_VER="$(grep -E '^CLANG_VERSION=' "$WS/common/build.config.constants" | cut -d= -f2)"
+          RUSTC_VER="$(grep -E '^RUSTC_VERSION=' "$WS/common/build.config.constants" | cut -d= -f2)"
+          echo "CLANG_VER=$CLANG_VER" >> "$GITHUB_ENV"
+          echo "RUSTC_VER=$RUSTC_VER" >> "$GITHUB_ENV"
+          du -sh "$WS/common" "$WS/dm" "$WS/vm"
+          df -h "$WS"
+
+      - name: Stream-extract pinned AOSP main-kernel-2025 toolchains
+        run: |
+          mkdir -p "$TC_DIR/clang" "$TC_DIR/rust" "$TC_DIR/clang-tools" "$TC_DIR/kbuild-tools" "$TC_DIR/libufdt"
+          echo "==> clang-${CLANG_VER}"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main-kernel-2025/clang-${CLANG_VER}.tar.gz" \
+            | tar -xz -C "$TC_DIR/clang"
+          echo "==> rust ${RUSTC_VER}"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/rust/+archive/refs/heads/main-kernel-2025/linux-x86/${RUSTC_VER}.tar.gz" \
+            | tar -xz -C "$TC_DIR/rust"
+          echo "==> clang-tools (bindgen)"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang-tools/+archive/refs/heads/main-kernel-2025/linux-x86.tar.gz" \
+            | tar -xz -C "$TC_DIR/clang-tools"
+          echo "==> kernel/prebuilts/build-tools (pahole, dtc, depmod, mkdtboimg)"
+          curl -fsSL "https://android.googlesource.com/kernel/prebuilts/build-tools/+archive/refs/heads/main-kernel-2025/linux-x86.tar.gz" \
+            | tar -xz -C "$TC_DIR/kbuild-tools"
+          echo "==> mkdtboimg.py"
+          curl -fsSL "https://android.googlesource.com/platform/system/libufdt/+/refs/heads/main-kernel-2025/utils/src/mkdtboimg.py?format=TEXT" \
+            | base64 -d > "$TC_DIR/libufdt/mkdtboimg.py"
+          chmod +x "$TC_DIR/libufdt/mkdtboimg.py"
+          echo "=== Tool versions ==="
+          export PATH="$TC_DIR/clang/bin:$TC_DIR/rust/bin:$TC_DIR/clang-tools/bin:$TC_DIR/kbuild-tools/bin:$PATH"
+          export LD_LIBRARY_PATH="$TC_DIR/clang/lib:$TC_DIR/clang-tools/lib64:$TC_DIR/kbuild-tools/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$TC_DIR/clang/bin/clang" --version | head -n 2
+          "$TC_DIR/rust/bin/rustc" --version || true
+          "$TC_DIR/clang-tools/bin/bindgen" --version || true
+          "$TC_DIR/kbuild-tools/bin/pahole" --version || true
+          "$TC_DIR/kbuild-tools/bin/dtc" --version || true
+          du -sh "$TC_DIR"/*
+          df -h "$WS"
+
+      - name: Run 6.12 GKI + OOT builds
+        id: build
+        run: |
+          set +e
+          export PATH="$TC_DIR/clang/bin:$TC_DIR/rust/bin:$TC_DIR/clang-tools/bin:$TC_DIR/kbuild-tools/bin:$PATH"
+          export LIBCLANG_PATH="$TC_DIR/clang/lib"
+          export LD_LIBRARY_PATH="$TC_DIR/clang/lib:$TC_DIR/clang-tools/lib64:$TC_DIR/kbuild-tools/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export KCFLAGS="-D__ANDROID_COMMON_KERNEL__"
+          JOBS="$(nproc)"
+          KEEP_FLAG=""
+          if [[ "${{ inputs.keep_going }}" == "true" ]]; then
+            KEEP_FLAG="-k"
+          fi
+
+          GKI_OUT="$OUT_DIR/common"
+          mkdir -p "$GKI_OUT"
+
+          echo "=== [1/5] Configure GKI 6.12 + x6837_gki_612.fragment ==="
+          "$WS/common/scripts/kconfig/merge_config.sh" -m -O "$GKI_OUT" \
+            "$WS/common/arch/arm64/configs/gki_defconfig" \
+            "$WS/common/arch/arm64/configs/x6837_gki_612.fragment" 2>&1 | tee "$LOG_DIR/00_config.log"
+          make -C "$WS/common" O="$GKI_OUT" olddefconfig 2>&1 | tee -a "$LOG_DIR/00_config.log"
+          CFG_RC=${PIPESTATUS[0]}
+          grep -E 'CONFIG_(CFG80211|MAC80211|REBOOT_MODE|SYSCON_REBOOT_MODE|ARM_DSU_PMU|IIO_TRIGGERED_BUFFER|IIO_KFIFO_BUF|MMC_CQHCI|CRYPTO_LZO|ZRAM_DEF_COMP_LZ4|RUST|ANDROID_BINDER_IPC_RUST)' "$GKI_OUT/.config" | tee "$LOG_DIR/00_config_check.txt"
+
+          echo "=== [2/5] Build GKI Image.gz, modules, modules_prepare, headers ==="
+          make -C "$WS/common" O="$GKI_OUT" -j"$JOBS" Image.gz modules modules_prepare 2>&1 | tee "$LOG_DIR/01_gki.log"
+          GKI_RC=${PIPESTATUS[0]}
+          if [[ "$GKI_RC" -eq 0 ]]; then
+            make -C "$WS/common" O="$GKI_OUT" INSTALL_HDR_PATH="$OUT_DIR/kernel-headers" headers_install 2>&1 | tee -a "$LOG_DIR/01_gki.log"
+            HDR_RC=${PIPESTATUS[0]}
+          else
+            HDR_RC=$GKI_RC
+          fi
+
+          DM_RC=1
+          VM_RC=1
+          DTB_RC=1
+          DTBO_RC=1
+          if [[ "$GKI_RC" -eq 0 ]]; then
+            echo "=== [3/5] Build devices_modules-6.12 ($KEEP_FLAG) ==="
+            make -C "$WS/common" O="$GKI_OUT" M="$WS/dm" \
+              DM="$WS/dm" KS="$WS/common" DEVICE_MODULES_PATH="$WS/dm" \
+              $KEEP_FLAG -j"$JOBS" modules 2>&1 | tee "$LOG_DIR/02_dm.log"
+            DM_RC=${PIPESTATUS[0]}
+
+            echo "=== [4/5] Build mt6789-x6837_h897.dtb & test DTBO overlay ==="
+            DTS_DIR="$WS/dm/arch/arm64/boot/dts/mediatek"
+            mkdir -p "$OUT_DIR/dtb"
+            DTC_BIN="$GKI_OUT/scripts/dtc/dtc"
+            [[ -x "$DTC_BIN" ]] || DTC_BIN="$(command -v dtc)"
+            cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+              -I"$WS/dm/include" -I"$WS/common/include" -I"$DTS_DIR" \
+              "$DTS_DIR/mt6789-x6837_h897.dts" -o "$OUT_DIR/mt6789-x6837_h897.dts.pp" 2>&1 | tee "$LOG_DIR/03_dts.log"
+            "$DTC_BIN" -@ -I dts -O dtb -o "$OUT_DIR/dtb/mt6789-x6837_h897.dtb" "$OUT_DIR/mt6789-x6837_h897.dts.pp" 2>&1 | tee -a "$LOG_DIR/03_dts.log"
+            DTB_RC=${PIPESTATUS[0]}
+
+            "$DTC_BIN" -@ -I dts -O dtb -o "$OUT_DIR/mt6789-x6837_h897-overlay.dtbo" "$DTS_DIR/mt6789-x6837_h897-overlay.dts" 2>&1 | tee "$LOG_DIR/dtbo_dtc.log"
+            DTBO_RC=${PIPESTATUS[0]}
+            if [[ "$DTBO_RC" -eq 0 ]]; then
+              python3 "$TC_DIR/libufdt/mkdtboimg.py" create "$OUT_DIR/dtbo.img" "$OUT_DIR/mt6789-x6837_h897-overlay.dtbo" 2>&1 | tee -a "$LOG_DIR/dtbo_dtc.log"
+              DTBO_RC=${PIPESTATUS[0]}
+            fi
+
+            echo "=== [5/5] Build vendor_mediatek_kernel_modules-6.12 ==="
+            if [[ -f "$WS/dm/Module.symvers" ]]; then
+              KERNEL_SRC="$WS/common" KERNEL_OUT="$GKI_OUT" DEVICE_MODULES_PATH="$WS/dm" \
+                DM_SYMVERS="$WS/dm/Module.symvers" \
+                KBUILD_ARGS="ARCH=arm64 LLVM=1 LLVM_IAS=1 $KEEP_FLAG -j$JOBS" \
+                "$WS/vm/build_vendor_modules.sh" all 2>&1 | tee "$LOG_DIR/04_vm.log"
+              VM_RC=${PIPESTATUS[0]}
+            else
+              echo "ERROR: Missing $WS/dm/Module.symvers; cannot chain vm-6.12" | tee "$LOG_DIR/04_vm.log"
+              VM_RC=2
+            fi
+          fi
+
+          # Collect summary & stage whatever built cleanly
+          find "$GKI_OUT" "$WS/dm" "$WS/vm" -name '*.ko' | sort > "$LOG_DIR/built_kos.txt"
+          BUILT_COUNT="$(wc -l < "$LOG_DIR/built_kos.txt")"
+          {
+            echo "CFG_RC=$CFG_RC"
+            echo "GKI_RC=$GKI_RC"
+            echo "HDR_RC=$HDR_RC"
+            echo "DM_RC=$DM_RC"
+            echo "DTB_RC=$DTB_RC"
+            echo "DTBO_RC=$DTBO_RC"
+            echo "VM_RC=$VM_RC"
+            echo "BUILT_KO_COUNT=$BUILT_COUNT"
+          } | tee "$LOG_DIR/summary.txt"
+
+          # Stage Image.gz, DTB, DTBO, headers, and stripped modules
+          mkdir -p "$STAGE_DIR/dtb" "$STAGE_DIR/ramdisk" "$STAGE_DIR/vendor_dlkm" "$STAGE_DIR/kernel-headers"
+          cp -f target-kernel/ramdisk/modules.load* "$STAGE_DIR/ramdisk/"
+          cp -f target-kernel/vendor_dlkm/modules.load "$STAGE_DIR/vendor_dlkm/"
+          [[ -f "$GKI_OUT/arch/arm64/boot/Image.gz" ]] && cp -f "$GKI_OUT/arch/arm64/boot/Image.gz" "$STAGE_DIR/Image.gz"
+          [[ -f "$OUT_DIR/dtb/mt6789-x6837_h897.dtb" ]] && cp -f "$OUT_DIR/dtb/mt6789-x6837_h897.dtb" "$STAGE_DIR/dtb/"
+          [[ -f "$OUT_DIR/dtbo.img" ]] && cp -f "$OUT_DIR/dtbo.img" "$STAGE_DIR/dtbo.img"
+          [[ -d "$OUT_DIR/kernel-headers" ]] && cp -a "$OUT_DIR/kernel-headers/." "$STAGE_DIR/kernel-headers/"
+
+          declare -A KO_MAP=()
+          while IFS= read -r ko; do
+            [[ -z "$ko" ]] && continue
+            KO_MAP["$(basename "$ko")"]="$ko"
+          done < "$LOG_DIR/built_kos.txt"
+
+          stage_list() {
+            local lf="$1" dd="$2"
+            local ok=0 miss=0
+            while IFS= read -r mod || [[ -n "$mod" ]]; do
+              [[ -z "$mod" || "$mod" == \#* ]] && continue
+              if [[ -n "${KO_MAP[$mod]:-}" ]]; then
+                "$TC_DIR/clang/bin/llvm-strip" --strip-debug -o "$dd/$mod" "${KO_MAP[$mod]}"
+                ok=$((ok+1))
+              else
+                echo "MISSING [$lf]: $mod" >> "$LOG_DIR/missing_modules.txt"
+                miss=$((miss+1))
+              fi
+            done < "$lf"
+            echo "STAGED $lf -> ok=$ok missing=$miss" | tee -a "$LOG_DIR/summary.txt"
+          }
+          : > "$LOG_DIR/missing_modules.txt"
+          stage_list "$STAGE_DIR/ramdisk/modules.load" "$STAGE_DIR/ramdisk"
+          stage_list "$STAGE_DIR/ramdisk/modules.load.recovery" "$STAGE_DIR/ramdisk"
+          stage_list "$STAGE_DIR/vendor_dlkm/modules.load" "$STAGE_DIR/vendor_dlkm"
+
+          tar -I 'zstd -T0 -6' -cf "$OUT_DIR/x6837-kernel-6.12-${{ inputs.branch }}.tar.zst" -C "$STAGE_DIR" .
+          ls -lh "$OUT_DIR/x6837-kernel-6.12-${{ inputs.branch }}.tar.zst" | tee -a "$LOG_DIR/summary.txt"
+
+          # Fail clearly if any required stage returned non-zero
+          echo "CFG_RC=$CFG_RC GKI_RC=$GKI_RC DM_RC=$DM_RC DTB_RC=$DTB_RC DTBO_RC=$DTBO_RC VM_RC=$VM_RC"
+          if [[ "$CFG_RC" -ne 0 || "$GKI_RC" -ne 0 || "$DM_RC" -ne 0 || "$DTB_RC" -ne 0 || "$DTBO_RC" -ne 0 || "$VM_RC" -ne 0 ]]; then
+            exit 1
+          fi
+
+      - name: Upload build logs (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k612-logs-${{ inputs.branch }}
+          path: ${{ env.LOG_DIR }}
+          retention-days: 14
+
+      - name: Upload staged kernel package artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x6837-kernel-6.12-${{ inputs.branch }}
+          path: ${{ env.OUT_DIR }}/x6837-kernel-6.12-${{ inputs.branch }}.tar.zst
+          retention-days: 14
+
+      - name: Publish/update GitHub Release (optional)
+        if: success() && inputs.publish_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="kernel-6.12-${{ inputs.branch }}"
+          TARBALL="$OUT_DIR/x6837-kernel-6.12-${{ inputs.branch }}.tar.zst"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TARBALL" --clobber
+          else
+            gh release create "$TAG" "$TARBALL" \
+              --title "X6837 Linux 6.12 Prebuilt (${{ inputs.branch }})" \
+              --notes-file "$LOG_DIR/summary.txt"
+          fi
