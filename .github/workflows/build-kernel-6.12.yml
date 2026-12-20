@@ -41,7 +41,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            bc bison build-essential cpio flex gawk libelf-dev libncurses-dev \
+            bc bison build-essential cpio flex gawk kmod libelf-dev libncurses-dev \
             libssl-dev libdw-dev zlib1g-dev libzstd-dev pkg-config libxml2-utils lz4 python3 rsync zstd unzip device-tree-compiler \
             ca-certificates curl git
 
@@ -169,8 +169,13 @@ jobs:
             cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
               -I"$WS/dm/include" -I"$WS/common/include" -I"$DTS_DIR" \
               "$DTS_DIR/mt6789-x6837_h897.dts" -o "$OUT_DIR/mt6789-x6837_h897.dts.pp" 2>&1 | tee "$LOG_DIR/03_dts.log"
-            "$DTC_BIN" -@ -I dts -O dtb -o "$OUT_DIR/dtb/mt6789-x6837_h897.dtb" "$OUT_DIR/mt6789-x6837_h897.dts.pp" 2>&1 | tee -a "$LOG_DIR/03_dts.log"
+            "$DTC_BIN" -@ -I dts -O dtb -o "$OUT_DIR/dtb/mt6789-x6837_h897.raw.dtb" "$OUT_DIR/mt6789-x6837_h897.dts.pp" 2>&1 | tee -a "$LOG_DIR/03_dts.log"
             DTB_RC=${PIPESTATUS[0]}
+            if [[ "$DTB_RC" -eq 0 ]]; then
+              # MediaTek MT6789 LK (dtbo.c) expects dt_table_header (0xd7b7ab1e) wrapping vendor_boot dtb
+              python3 "$TC_DIR/libufdt/mkdtboimg.py" create "$OUT_DIR/dtb/mt6789-x6837_h897.dtb" "$OUT_DIR/dtb/mt6789-x6837_h897.raw.dtb" 2>&1 | tee -a "$LOG_DIR/03_dts.log"
+              DTB_RC=${PIPESTATUS[0]}
+            fi
 
             "$DTC_BIN" -@ -I dts -O dtb -o "$OUT_DIR/mt6789-x6837_h897-overlay.dtbo" "$DTS_DIR/mt6789-x6837_h897-overlay.dts" 2>&1 | tee "$LOG_DIR/dtbo_dtc.log"
             DTBO_RC=${PIPESTATUS[0]}
@@ -242,12 +247,72 @@ jobs:
           stage_list "$STAGE_DIR/ramdisk/modules.load.recovery" "$STAGE_DIR/ramdisk"
           stage_list "$STAGE_DIR/vendor_dlkm/modules.load" "$STAGE_DIR/vendor_dlkm"
 
+          echo "=== Verifying DT table headers (0xd7b7ab1e) & module hard deps ==="
+          DEP_RC=0
+          python3 - "$STAGE_DIR" <<'PYEOF' || DEP_RC=$?
+          import os, struct, subprocess, sys
+          stage = sys.argv[1]
+          ok = True
+          for rel in ["dtb/mt6789-x6837_h897.dtb", "dtbo.img"]:
+              p = os.path.join(stage, rel)
+              with open(p, "rb") as f:
+                  hdr = struct.unpack(">8I", f.read(32))
+                  ent = struct.unpack(">8I", f.read(32))
+                  f.seek(ent[1])
+                  inner = f.read(4)
+              if hdr[0] != 0xd7b7ab1e or inner != b"\xd0\x0d\xfe\xed":
+                  print(f"ERROR: {rel} bad DT table header: magic=0x{hdr[0]:x} inner={inner.hex()}", file=sys.stderr)
+                  ok = False
+              else:
+                  print(f"OK: {rel} magic=0xd7b7ab1e total={hdr[1]} entry0={ent[0]}@{ent[1]} inner=d00dfeed")
+
+          def load_set(path):
+              return [l.strip() for l in open(path) if l.strip() and not l.strip().startswith("#")]
+
+          def avail_kos(dirs):
+              s = set()
+              for d in dirs:
+                  for fn in os.listdir(d):
+                      if fn.endswith(".ko"):
+                          s.add(fn[:-3])
+              return s
+
+          ram_dir = os.path.join(stage, "ramdisk")
+          vdl_dir = os.path.join(stage, "vendor_dlkm")
+          checks = [
+              ("ramdisk/modules.load", load_set(os.path.join(ram_dir, "modules.load")), ram_dir, avail_kos([ram_dir])),
+              ("ramdisk/modules.load.recovery", load_set(os.path.join(ram_dir, "modules.load.recovery")), ram_dir, avail_kos([ram_dir])),
+              ("vendor_dlkm/modules.load", load_set(os.path.join(vdl_dir, "modules.load")), vdl_dir, avail_kos([ram_dir, vdl_dir])),
+          ]
+          for label, mods, mdir, avail in checks:
+              miss = []
+              for m in mods:
+                  p = os.path.join(mdir, m)
+                  if not os.path.exists(p):
+                      miss.append(f"{m} (FILE MISSING)")
+                      continue
+                  out = subprocess.check_output(["modinfo", p], text=True, stderr=subprocess.DEVNULL)
+                  for line in out.splitlines():
+                      if line.startswith("depends:"):
+                          deps = [x.strip() for x in line.split(":", 1)[1].split(",") if x.strip()]
+                          for dep in deps:
+                              if dep not in avail:
+                                  miss.append(f"{m} -> {dep}.ko")
+              if miss:
+                  print(f"ERROR: {label} unsatisfied deps: {miss}", file=sys.stderr)
+                  ok = False
+              else:
+                  print(f"OK: {label} ({len(mods)} modules, 0 missing deps)")
+          sys.exit(0 if ok else 1)
+          PYEOF
+          echo "DEP_RC=$DEP_RC" | tee -a "$LOG_DIR/summary.txt"
+
           tar -I 'zstd -T0 -6' -cf "$OUT_DIR/x6837-kernel-6.12-${{ inputs.branch }}.tar.zst" -C "$STAGE_DIR" .
           ls -lh "$OUT_DIR/x6837-kernel-6.12-${{ inputs.branch }}.tar.zst" | tee -a "$LOG_DIR/summary.txt"
 
           # Fail clearly if any required stage returned non-zero
-          echo "CFG_RC=$CFG_RC GKI_RC=$GKI_RC DM_RC=$DM_RC DTB_RC=$DTB_RC DTBO_RC=$DTBO_RC VM_RC=$VM_RC"
-          if [[ "$CFG_RC" -ne 0 || "$GKI_RC" -ne 0 || "$DM_RC" -ne 0 || "$DTB_RC" -ne 0 || "$DTBO_RC" -ne 0 || "$VM_RC" -ne 0 ]]; then
+          echo "CFG_RC=$CFG_RC GKI_RC=$GKI_RC DM_RC=$DM_RC DTB_RC=$DTB_RC DTBO_RC=$DTBO_RC VM_RC=$VM_RC DEP_RC=$DEP_RC"
+          if [[ "$CFG_RC" -ne 0 || "$GKI_RC" -ne 0 || "$DM_RC" -ne 0 || "$DTB_RC" -ne 0 || "$DTBO_RC" -ne 0 || "$VM_RC" -ne 0 || "$DEP_RC" -ne 0 ]]; then
             exit 1
           fi
 

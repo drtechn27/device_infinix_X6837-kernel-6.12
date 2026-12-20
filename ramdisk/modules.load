@@ -29,6 +29,8 @@ arm_dsu_pmu.ko
 mtk-icc-core.ko
 mtk-mmdvfs.ko
 mtk-mmdvfs-debug.ko
+mm-monitor-platform-mt6789.ko
+mtk-mm-monitor-controller.ko
 mmqos-common.ko
 mmqos-mt6789.ko
 mtk_iommu.ko
@@ -100,7 +102,9 @@ mtk_sync.ko
 emi.ko
 emi-mpu.ko
 mediatek-cpufreq-hw.ko
+rfkill.ko
 cfg80211.ko
+libarc4.ko
 mac80211.ko
 tinysys-scmi.ko
 tran-fp.ko

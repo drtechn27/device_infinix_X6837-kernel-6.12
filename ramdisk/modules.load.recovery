@@ -31,6 +31,8 @@ arm_dsu_pmu.ko
 mtk-icc-core.ko
 mtk-mmdvfs.ko
 mtk-mmdvfs-debug.ko
+mm-monitor-platform-mt6789.ko
+mtk-mm-monitor-controller.ko
 mmqos-common.ko
 mmqos-mt6789.ko
 mtk_iommu.ko
@@ -96,6 +98,7 @@ leds-mtk-pwm.ko
 extcon-mtk-usb.ko
 tcpci_late_sync.ko
 mtk-battery-oc-throttling.ko
+pmic-lvsys-notify.ko
 mtk-low-battery-throttling.ko
 pmic-lbat-service.ko
 mtk-dynamic-loading-throttling.ko
@@ -111,7 +114,9 @@ mtk-cqdma.ko
 mtk_sync.ko
 emi.ko
 emi-mpu.ko
+rfkill.ko
 cfg80211.ko
+libarc4.ko
 mac80211.ko
 tinysys-scmi.ko
 mtk_rpmsg_mbox.ko

@@ -10,10 +10,13 @@ ccci_ccif.ko
 ccci_dpmaif.ko
 ccci_fsm_scp.ko
 ccmni.ko
+mii.ko
+usbnet.ko
 asix.ko
 ax88179_178a.ko
 rps_perf.ko
 mtk-battery-oc-throttling.ko
+pmic-lvsys-notify.ko
 mtk-low-battery-throttling.ko
 mtk-dynamic-loading-throttling.ko
 mtk-bp-thl.ko
