@@ -50,6 +50,7 @@ phy-mtk-tphy.ko
 musb_hdrc.ko
 musb_main.ko
 mtk-pmic-wrap.ko
+mt635x-efuse.ko
 mt635x-auxadc.ko
 mt6397.ko
 mt6358-regulator.ko
@@ -106,6 +107,7 @@ rfkill.ko
 cfg80211.ko
 libarc4.ko
 mac80211.ko
+mtk-mbox.ko
 tinysys-scmi.ko
 tran-fp.ko
 mtk_rfc_adapter.ko
